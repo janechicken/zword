@@ -657,7 +657,9 @@ fn classify(file: &mut File, length: u64) -> Result<(ArtifactKind, Option<DiscLa
     let mut head = [0_u8; 36];
     let n = file.read(&mut head)?;
     let bytes = &head[..n];
-    let kind = if bytes.starts_with(b"\x7fELF") {
+    let kind = if bytes.starts_with(b"\x7fELF")
+        || (bytes.starts_with(b"\x7eELF") && crate::wiiu_rpx::is_wiiu_rpx(bytes))
+    {
         ArtifactKind::Elf
     } else if bytes.starts_with(b"MZ") {
         use crate::pe_header::legacy::{self, LegacyFormat};

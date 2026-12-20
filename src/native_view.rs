@@ -277,6 +277,14 @@ impl ImageSource {
                     },
                 });
             }
+            // A Wii U RPX/RPL is analyzed through its laid-out ELF32 image
+            // for both analyses and observed listings: the raw compressed
+            // sections cannot be scanned for strings, symbols, or code.
+            if (prefix.starts_with(b"\x7fELF") || prefix.starts_with(b"\x7eELF"))
+                && let Some(layout) = crate::image::rpx_layout_snapshot(path, &mut resolve)?
+            {
+                return Ok(Self::Native(layout));
+            }
             // A stored relocatable object is analyzed through its laid-out
             // image (elf_rel, coff_obj), made on first use.
             if layout
@@ -284,10 +292,9 @@ impl ImageSource {
                     || prefix[..2] == [0x64, 0x86]
                     || prefix[..2] == [0x64, 0xaa]
                     || prefix[..4] == [0, 0, 0xff, 0xff])
+                && let Some(layout) = crate::image::object_layout_snapshot(path, &mut resolve)?
             {
-                if let Some(layout) = crate::image::object_layout_snapshot(path, &mut resolve)? {
-                    return Ok(Self::Native(layout));
-                }
+                return Ok(Self::Native(layout));
             }
             if layout {
                 unsupported_macho_object(&mut file, 0)?;

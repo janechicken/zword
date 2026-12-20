@@ -247,6 +247,7 @@ mod wasm_pseudocode;
 mod wasm_scalar;
 pub mod wasm_store;
 pub mod wasm_sweep;
+pub mod wiiu_rpx;
 // The principal rules and the operator override compile everywhere; the
 // checks themselves are Windows only.
 pub mod windows_path_trust;

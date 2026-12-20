@@ -1114,14 +1114,51 @@ impl Image {
         } else {
             false
         };
+        let mut wiiu_rpx = false;
+        if &magic == b"\x7fELF" || &magic == b"\x7eELF" {
+            source.seek(SeekFrom::Start(0))?;
+            let mut head = [0_u8; 20];
+            let mut read = 0;
+            while read < head.len() {
+                let count = source.read(&mut head[read..])?;
+                if count == 0 {
+                    break;
+                }
+                read += count;
+            }
+            source.seek(SeekFrom::Start(0))?;
+            wiiu_rpx = crate::wiiu_rpx::is_wiiu_rpx(&head[..read]);
+        }
         let mut open_warnings = Vec::new();
+        if wiiu_rpx {
+            let length = source.len()?;
+            if length > crate::wiiu_rpx::MAX_RPX_BYTES {
+                bail!(
+                    "Wii U RPX/RPL is {length} bytes; zword lays out inputs of at most {} MiB",
+                    crate::wiiu_rpx::MAX_RPX_BYTES >> 20
+                );
+            }
+            source.seek(SeekFrom::Start(0))?;
+            let mut raw = Vec::new();
+            source.read_to_end(&mut raw)?;
+            let laid_out = crate::wiiu_rpx::layout(&raw)?;
+            open_warnings.extend(
+                laid_out
+                    .warnings
+                    .into_iter()
+                    .take(MAX_LAYOUT_WARNINGS)
+                    .map(|warning| bounded_warning(warning, MAX_LAYOUT_WARNING_BYTES)),
+            );
+            source = ImageInput::from_bytes(Arc::from(laid_out.bytes));
+        }
+        let elf_magic = &magic == b"\x7fELF" || wiiu_rpx;
         let mut xbe_kernel_imports = Vec::new();
-        let coff_object = if &magic == b"\x7fELF" || psx_exe || &magic == xbe::MAGIC {
+        let coff_object = if elf_magic || psx_exe || &magic == xbe::MAGIC {
             None
         } else {
             coff_object_kind(&mut source)?
         };
-        let (info, mut elf_metadata, high_vm_segments) = if &magic == b"\x7fELF" {
+        let (info, mut elf_metadata, high_vm_segments) = if elf_magic {
             let (info, elf_metadata) = parse_elf(&mut source)?;
             if info.architecture == crate::mips::R5900_ARCHITECTURE
                 && elf_metadata.r5900_code_ranges.is_none()
@@ -10289,6 +10326,10 @@ fn raw_relocatable_warning(source: &mut ImageInput) -> Result<Option<String>> {
 /// object's laid-out image. Versioned with the layout rules.
 pub const OBJECT_LAYOUT_POINTER: &str = "object-layout-v2.id";
 
+/// The file in a stored object's directory that holds the binary ID of a
+/// Wii U RPX/RPL's laid-out ELF32 image. Versioned with the layout rules.
+pub const RPX_LAYOUT_POINTER: &str = "wiiu-rpx-layout-v1.id";
+
 /// The context of an error that is a property of a relocatable object (it
 /// cannot be laid out), as opposed to an I/O or store failure while making
 /// its layout. Callers that persist an explicit failed state check for it.
@@ -10527,10 +10568,9 @@ pub fn object_layout_snapshot(
     if let Some(recorded) = recorded {
         let id = recorded.trim();
         if id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            match resolve(id) {
-                Ok(snapshot) => return Ok(Some(snapshot)),
-                // A missing or damaged layout is made again below.
-                Err(_) => {}
+            // A missing or damaged layout is made again below.
+            if let Ok(snapshot) = resolve(id) {
+                return Ok(Some(snapshot));
             }
         }
     }
@@ -10585,6 +10625,142 @@ pub fn object_layout_snapshot(
     // Record the layout for later opens: written beside, then renamed over.
     let temporary = directory.join(format!(
         ".{OBJECT_LAYOUT_POINTER}.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos())
+    ));
+    let recorded = (|| -> Result<()> {
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+
+            crate::windows_path_trust::windows_profile::verify_confidential_directory(directory)?;
+            let mut file =
+                crate::windows_path_trust::windows_profile::create_private_generated_file(
+                    &temporary,
+                )?;
+            file.write_all(digest.as_bytes())?;
+            file.sync_all()?;
+            crate::windows_path_trust::windows_profile::verify_private_file(&file)?;
+            drop(file);
+        }
+        #[cfg(not(windows))]
+        std::fs::write(&temporary, &digest)?;
+        #[cfg(windows)]
+        {
+            std::fs::hard_link(&temporary, &pointer)?;
+            if let Err(error) = crate::windows_path_trust::windows_profile::verify_private_file(
+                &File::open(&pointer)?,
+            ) {
+                let _ = std::fs::remove_file(&pointer);
+                return Err(error);
+            }
+            std::fs::remove_file(&temporary)?;
+        }
+        #[cfg(not(windows))]
+        std::fs::rename(&temporary, &pointer)?;
+        Ok(())
+    })();
+    if recorded.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    Ok(Some(snapshot.path))
+}
+
+/// For a stored Wii U RPX/RPL, the verified snapshot of its laid-out ELF32
+/// image (see [`crate::wiiu_rpx`]), made and stored on first use. `None`
+/// for every other input, and for an RPX that is not in a store directory.
+/// `resolve` returns the verified snapshot of a binary ID.
+///
+/// The laid-out image is a store object of its own, recorded in the
+/// object's directory by [`RPX_LAYOUT_POINTER`], so every reader of the
+/// input (sweeps, decompilation, names, references) reads the same bytes.
+pub fn rpx_layout_snapshot(
+    path: &Path,
+    resolve: &mut dyn FnMut(&str) -> Result<PathBuf>,
+) -> Result<Option<PathBuf>> {
+    let mut file = File::open(path)?;
+    let mut head = [0u8; 64];
+    let read = file.read(&mut head)?;
+    drop(file);
+    if !crate::wiiu_rpx::is_wiiu_rpx(&head[..read]) {
+        return Ok(None);
+    }
+    let Some(directory) = path.parent() else {
+        return Ok(None);
+    };
+    let Some((root, _source_id)) = snapshot_store_root(path) else {
+        return Ok(None);
+    };
+    let pointer = directory.join(RPX_LAYOUT_POINTER);
+    let recorded = std::fs::read_to_string(&pointer).ok();
+    #[cfg(windows)]
+    let recorded = recorded.filter(|_| {
+        crate::store::trust::origin(&root) != crate::store::trust::Origin::Local
+            || (crate::windows_path_trust::windows_profile::verify_confidential_directory(
+                directory,
+            )
+            .is_ok()
+                && File::open(&pointer).is_ok_and(|file| {
+                    crate::windows_path_trust::windows_profile::verify_private_file(&file).is_ok()
+                }))
+    });
+    if let Some(recorded) = recorded {
+        let id = recorded.trim();
+        if id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            // A missing or damaged layout is made again below.
+            if let Ok(snapshot) = resolve(id) {
+                return Ok(Some(snapshot));
+            }
+        }
+    }
+    let length = std::fs::metadata(path)?.len();
+    if length > crate::wiiu_rpx::MAX_RPX_BYTES {
+        return Err(anyhow::anyhow!(
+            "Wii U RPX/RPL is {length} bytes; zword lays out inputs of at most {} MiB",
+            crate::wiiu_rpx::MAX_RPX_BYTES >> 20
+        ));
+    }
+    let bytes = std::fs::read(path)?;
+    let layout = crate::wiiu_rpx::layout(&bytes)?;
+    drop(bytes);
+    let digest = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&layout.bytes))
+    };
+    let staged = crate::store::Materialization::new(&root)?;
+    {
+        use std::io::Write;
+        let staged_path = staged.directory().join(&digest);
+        #[cfg(unix)]
+        let mut file = crate::store::private_file_options().open(&staged_path)?;
+        #[cfg(windows)]
+        let mut file = crate::windows_path_trust::windows_profile::create_private_generated_file(
+            &staged_path,
+        )?;
+        #[cfg(not(any(unix, windows)))]
+        let mut file = File::create(&staged_path)?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            crate::macos_path_trust::admit_fd(
+                file.as_raw_fd(),
+                crate::macos_path_trust::ObjectKind::ConfidentialFile,
+            )
+            .with_context(|| {
+                crate::macos_path_trust::refusal("materialized image staging file", &staged_path)
+            })?;
+        }
+        file.write_all(&layout.bytes)?;
+        file.sync_all()?;
+        #[cfg(windows)]
+        crate::windows_path_trust::windows_profile::verify_private_file(&file)?;
+    }
+    let snapshot = crate::store::adopt_materialized(staged, &digest, layout.bytes.len() as u64)?;
+    // Record the layout for later opens: written beside, then renamed over.
+    let temporary = directory.join(format!(
+        ".{RPX_LAYOUT_POINTER}.{}.{}.tmp",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
