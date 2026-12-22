@@ -8,7 +8,9 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    fs::File,
     io::Read,
+    path::Path,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -88,6 +90,15 @@ pub fn is_wiiu_rpx(head: &[u8]) -> bool {
         && head[7] == ELF_IDENT_OS_CAFE
         && u16::from_be_bytes([head[16], head[17]]) == ELF_FILETYPE_CAFE_RPL
         && u16::from_be_bytes([head[18], head[19]]) == EM_PPC
+}
+
+/// Returns whether `path` begins with a Wii U RPX/RPL ELF32 header.
+pub fn is_wiiu_rpx_file(path: &Path) -> bool {
+    let mut header = [0_u8; 20];
+    File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok()
+        && is_wiiu_rpx(&header)
 }
 
 fn u16_be(data: &[u8], offset: usize) -> Option<u16> {

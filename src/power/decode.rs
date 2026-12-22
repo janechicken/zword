@@ -260,6 +260,7 @@ pub(crate) fn decode(word: u32, next: Option<u32>, address: u64, wide: bool) -> 
             let flow = trap_flow(rt);
             with_flow(insn(word, name.0, b.r(ra).i(si)), flow, None)
         }
+        4 if !wide => return paired_single_op4(w).or_else(|| vmx(w)),
         4 => return vmx(w),
         6 => {
             // lxvp / stxvp (DQ form): TP is bits 6-9, TX bit 10.
@@ -373,6 +374,7 @@ pub(crate) fn decode(word: u32, next: Option<u32>, address: u64, wide: bool) -> 
             };
             insn(word, name, b.mem(si, ra))
         }
+        56 if !wide => return paired_single_mem(w, "psq_l", false),
         56 => {
             // lq RTp, DQ(RA): RTp even, not equal to RA.
             if word & 15 != 0 || rt & 1 != 0 || rt == ra {
@@ -384,6 +386,7 @@ pub(crate) fn decode(word: u32, next: Option<u32>, address: u64, wide: bool) -> 
                 B::new().r(rt).mem(sext(u64::from(word & 0xfff0), 16), ra),
             )
         }
+        57 if !wide => return paired_single_mem(w, "psq_lu", true),
         57 => {
             let ds = sext(u64::from(word & 0xfffc), 16);
             match word & 3 {
@@ -403,7 +406,9 @@ pub(crate) fn decode(word: u32, next: Option<u32>, address: u64, wide: bool) -> 
             }
         }
         59 => return fp(w, true),
+        60 if !wide => return paired_single_mem(w, "psq_st", false),
         60 => return vsx(w),
+        61 if !wide => return paired_single_mem(w, "psq_stu", true),
         61 => {
             let ds = sext(u64::from(word & 0xfffc), 16);
             match word & 7 {
@@ -1461,6 +1466,108 @@ fn fp(w: W, single: bool) -> Option<Insn> {
 }
 
 /// VMX (opcode 4) instructions, and the integer multiply-add VA forms.
+/// Decode PowerPC 750CL/Broadway/Espresso quantized paired-single load/store
+/// forms (`psq_l`, `psq_lu`, `psq_st`, `psq_stu`).
+fn paired_single_mem(w: W, name: &'static str, update: bool) -> Option<Insn> {
+    let rt = w.t();
+    let ra = w.a();
+    if update && (ra == 0 || (name == "psq_lu" && ra == rt)) {
+        return None;
+    }
+    let w_flag = i64::from((w.0 >> 15) & 1);
+    let i_gqr = i64::from((w.0 >> 12) & 7);
+    let disp = sext(u64::from(w.0 & 0x0fff), 12);
+    Some(insn(
+        w.0,
+        name,
+        B::new().f(rt).mem(disp, ra).i(w_flag).i(i_gqr),
+    ))
+}
+
+/// Decode PowerPC 750CL/Broadway/Espresso paired-single opcode-4 forms.
+fn paired_single_op4(w: W) -> Option<Insn> {
+    let (rt, ra, rb, fc) = (w.t(), w.a(), w.b(), w.c());
+    let rc = w.rc();
+    let xo5 = w.xo5();
+    let xo6 = (w.0 >> 1) & 0x3f;
+    let xo10 = w.xo10();
+    let w_flag = i64::from((w.0 >> 10) & 1);
+    let i_gqr = i64::from((w.0 >> 7) & 7);
+
+    let a_form = match xo5 {
+        10 => Some(("ps_sum0", B::new().f(rt).f(ra).f(fc).f(rb))),
+        11 => Some(("ps_sum1", B::new().f(rt).f(ra).f(fc).f(rb))),
+        12 => Some(("ps_muls0", B::new().f(rt).f(ra).f(fc))),
+        13 => Some(("ps_muls1", B::new().f(rt).f(ra).f(fc))),
+        14 => Some(("ps_madds0", B::new().f(rt).f(ra).f(fc).f(rb))),
+        15 => Some(("ps_madds1", B::new().f(rt).f(ra).f(fc).f(rb))),
+        18 => Some(("ps_div", B::new().f(rt).f(ra).f(rb))),
+        20 => Some(("ps_sub", B::new().f(rt).f(ra).f(rb))),
+        21 => Some(("ps_add", B::new().f(rt).f(ra).f(rb))),
+        23 => Some(("ps_sel", B::new().f(rt).f(ra).f(fc).f(rb))),
+        24 => Some(("ps_res", B::new().f(rt).f(rb))),
+        25 => Some(("ps_mul", B::new().f(rt).f(ra).f(fc))),
+        26 => Some(("ps_rsqrte", B::new().f(rt).f(rb))),
+        28 => Some(("ps_msub", B::new().f(rt).f(ra).f(fc).f(rb))),
+        29 => Some(("ps_madd", B::new().f(rt).f(ra).f(fc).f(rb))),
+        30 => Some(("ps_nmsub", B::new().f(rt).f(ra).f(fc).f(rb))),
+        31 => Some(("ps_nmadd", B::new().f(rt).f(ra).f(fc).f(rb))),
+        _ => None,
+    };
+    if let Some((name, b)) = a_form {
+        return Some(with_rc(insn(w.0, name, b), rc));
+    }
+
+    match xo6 {
+        6 => {
+            return Some(insn(
+                w.0,
+                "psq_lx",
+                B::new().f(rt).ra0(ra).r(rb).i(w_flag).i(i_gqr),
+            ));
+        }
+        7 => {
+            return Some(insn(
+                w.0,
+                "psq_stx",
+                B::new().f(rt).ra0(ra).r(rb).i(w_flag).i(i_gqr),
+            ));
+        }
+        38 if ra != 0 && ra != rt => {
+            return Some(insn(
+                w.0,
+                "psq_lux",
+                B::new().f(rt).r(ra).r(rb).i(w_flag).i(i_gqr),
+            ));
+        }
+        39 if ra != 0 => {
+            return Some(insn(
+                w.0,
+                "psq_stux",
+                B::new().f(rt).r(ra).r(rb).i(w_flag).i(i_gqr),
+            ));
+        }
+        _ => {}
+    }
+
+    Some(match xo10 {
+        0 => insn(w.0, "ps_cmpu0", B::new().cr(w.bf()).f(ra).f(rb)),
+        32 => insn(w.0, "ps_cmpo0", B::new().cr(w.bf()).f(ra).f(rb)),
+        40 => with_rc(insn(w.0, "ps_neg", B::new().f(rt).f(rb)), rc),
+        64 => insn(w.0, "ps_cmpu1", B::new().cr(w.bf()).f(ra).f(rb)),
+        72 => with_rc(insn(w.0, "ps_mr", B::new().f(rt).f(rb)), rc),
+        96 => insn(w.0, "ps_cmpo1", B::new().cr(w.bf()).f(ra).f(rb)),
+        136 => with_rc(insn(w.0, "ps_nabs", B::new().f(rt).f(rb)), rc),
+        264 => with_rc(insn(w.0, "ps_abs", B::new().f(rt).f(rb)), rc),
+        528 => with_rc(insn(w.0, "ps_merge00", B::new().f(rt).f(ra).f(rb)), rc),
+        560 => with_rc(insn(w.0, "ps_merge01", B::new().f(rt).f(ra).f(rb)), rc),
+        592 => with_rc(insn(w.0, "ps_merge10", B::new().f(rt).f(ra).f(rb)), rc),
+        624 => with_rc(insn(w.0, "ps_merge11", B::new().f(rt).f(ra).f(rb)), rc),
+        1014 => insn(w.0, "dcbz_l", B::new().ra0(ra).r(rb)),
+        _ => return None,
+    })
+}
+
 fn vmx(w: W) -> Option<Insn> {
     let word = w.0;
     let t = w.t();
@@ -2187,5 +2294,33 @@ mod tests {
         assert_eq!(i.to_string(), "pli r6, 2863311530");
         let i = decode(0x0410_0002, Some(0xe480_0170), 0, true).unwrap();
         assert_eq!(i.to_string(), "pld r4, 131440(0), 1");
+    }
+
+    #[test]
+    fn decodes_espresso_paired_single_forms() {
+        let ppc32 = |word: u32| decode(word, None, 0x0200_0000, false).unwrap().to_string();
+        // psq_l f1, 16(r3), 0, 0
+        assert_eq!(ppc32(0xe023_0010), "psq_l f1, 16(r3), 0, 0");
+        // psq_st f2, -8(r4), 1, 2
+        assert_eq!(ppc32(0xf044_aff8), "psq_st f2, -8(r4), 1, 2");
+        // ps_muls0 f0, f1, f2
+        assert_eq!(ppc32(0x1001_0098), "ps_muls0 f0, f1, f2");
+        // ps_madds0 f3, f1, f2, f4
+        assert_eq!(ppc32(0x1061_209c), "ps_madds0 f3, f1, f2, f4");
+        // ps_add. f5, f1, f2
+        assert_eq!(ppc32(0x10a1_102b), "ps_add. f5, f1, f2");
+        // ps_merge00 f6, f1, f2
+        assert_eq!(ppc32(0x10c1_1420), "ps_merge00 f6, f1, f2");
+        // ps_cmpu0 cr0, f1, f2
+        assert_eq!(ppc32(0x1001_1000), "ps_cmpu0 cr0, f1, f2");
+        // psq_lx f0, 0, r4, 0, 0
+        assert_eq!(ppc32(0x1000_200c), "psq_lx f0, 0, r4, 0, 0");
+        // dcbz_l 0, r3
+        assert_eq!(ppc32(0x1000_1fec), "dcbz_l 0, r3");
+        // 64-bit mode still decodes VMX/Power10 encodings.
+        assert_eq!(
+            decode(0x1234_a484, None, 0x1000, true).unwrap().to_string(),
+            "vmr v17, v20"
+        );
     }
 }

@@ -145,6 +145,10 @@ const SPLIT_KERNEL_FUNCTION_INDEX_PROFILE: &str = "function-index-v21-split-kern
 /// is built again: under v16, or under v17 with v15's ARM32 rule, which
 /// that build did not have.
 const UNMERGED_ELF_PLT_ALIAS_FUNCTION_INDEX_PROFILE: &str = "function-index-v15-elf-plt-aliases";
+/// Wii U RPX/RPL images laid out from compressed sections with PPC32
+/// pointer and prologue discovery. Indexes built under `v6` before RPX
+/// support (often `unsupported` with 0 functions) are rebuilt.
+const WIIU_RPX_FUNCTION_INDEX_PROFILE: &str = "function-index-v22-wiiu-rpx";
 const MAGIC: &[u8; 8] = b"ZWFNIX01";
 /// The name under which a published index is attested (see `store::trust`).
 const TRUST_KIND: &str = "function-index";
@@ -1091,6 +1095,9 @@ fn open(
                 && header.architecture == "x86_64"
                 && header.profile == ORBIS_FUNCTION_INDEX_PROFILE)
             || (header.format == "elf"
+                && header.architecture == "ppc"
+                && header.profile == WIIU_RPX_FUNCTION_INDEX_PROFILE)
+            || (header.format == "elf"
                 && crate::cell_decode::CellIsa::for_architecture(&header.architecture).is_some()
                 && header.profile == CELL_FUNCTION_INDEX_PROFILE)
             || (header.format == "elf"
@@ -1410,6 +1417,8 @@ fn obsolete_native_index(path: &Path, header: &FunctionIndexHeader) -> bool {
         }
         // An index built before PowerPC images were decoded.
         "machine_20" => is_power_elf_file(&input),
+        // An index built before Wii U RPX/RPL unwrapping and PPC32 discovery.
+        "ppc" => crate::wiiu_rpx::is_wiiu_rpx_file(&input),
         // An index built before SPARC images were decoded.
         "machine_2" | "machine_18" | "machine_43" => is_sparc_elf_file(&input),
         // An index built before Xtensa images were decoded.
@@ -2844,6 +2853,13 @@ fn build_index(
             // Every selected fileset member, even if the collection's
             // command table could not be read by the symbol analyzer.
             KERNEL_FUNCTION_INDEX_PROFILE
+        } else if image.info.format == "elf"
+            && image.info.architecture == "ppc"
+            && object_directory(root, binary_id, false)
+                .ok()
+                .is_some_and(|dir| crate::wiiu_rpx::is_wiiu_rpx_file(&dir.join("input.bin")))
+        {
+            WIIU_RPX_FUNCTION_INDEX_PROFILE
         } else if is_arm64_macho(&image.info.format, &image.info.architecture)
             && image.fileset_header_range().is_none()
         {

@@ -1613,6 +1613,14 @@ fn discover_core(
             state.traverse();
         }
     }
+    if limits.max_scan_bytes > 0
+        && image.info.format == "elf"
+        && isa == InstructionSet::Power(crate::power::Variant::Ppc32)
+        && !overlaps
+    {
+        state.seed_ppc32_data_pointers();
+        state.traverse();
+    }
     if limits.max_scan_bytes > 0 && isa.arm_mode().is_none() {
         if overlaps {
             state
@@ -3936,11 +3944,100 @@ impl Traversal<'_> {
         (!header).then_some(start)
     }
 
+    fn seed_ppc32_data_pointers(&mut self) {
+        let mut window = MappedWindow::new(self.image);
+        let mut scanned = 0_usize;
+        let mut seeds: Vec<(u64, u64)> = Vec::new();
+        for index in 0..self.image.info.segments.len() {
+            let segment = &self.image.info.segments[index];
+            if segment.executable || !segment.readable {
+                continue;
+            }
+            let (base, backed) = (segment.address, segment.file_size.min(segment.memory_size));
+            let mut delta = base.wrapping_neg() & 3;
+            let mut pending: Vec<(u64, u64, bool)> = Vec::new();
+            let flush = |pending: &mut Vec<(u64, u64, bool)>, seeds: &mut Vec<(u64, u64)>| {
+                if pending.len() >= 2 {
+                    for &(slot, target, _) in pending.iter() {
+                        seeds.push((slot, target));
+                    }
+                } else if let Some(&(slot, target, true)) = pending.first() {
+                    seeds.push((slot, target));
+                }
+                pending.clear();
+            };
+            while delta.checked_add(4).is_some_and(|end| end <= backed) {
+                if scanned >= self.limits.max_scan_bytes {
+                    self.warnings.insert("data pointer scan limit reached");
+                    flush(&mut pending, &mut seeds);
+                    break;
+                }
+                let wanted = (self.limits.max_scan_bytes - scanned).min(WINDOW_BYTES * 4);
+                let Ok(bytes) = self.image.read_data_chunk(index, delta, wanted.max(4)) else {
+                    self.warnings
+                        .insert("could not read data bytes for the pointer scan");
+                    flush(&mut pending, &mut seeds);
+                    break;
+                };
+                let usable = bytes.len() & !3;
+                if usable == 0 {
+                    break;
+                }
+                for (row, value) in bytes[..usable].chunks_exact(4).enumerate() {
+                    let target =
+                        u64::from(u32::from_be_bytes(value.try_into().expect("four bytes")));
+                    if target.is_multiple_of(4)
+                        && self.is_code_address(target)
+                        && !self.decoded.is_interior(target)
+                        && let Some(code) = window.get(target, 12)
+                    {
+                        let prologue = ppc32_entry_prologue(code).is_some();
+                        let prev_boundary = target.checked_sub(4).is_some_and(|prev_addr| {
+                            self.image
+                                .read_code(prev_addr, 4)
+                                .ok()
+                                .and_then(|bytes| <[u8; 4]>::try_from(bytes.as_slice()).ok())
+                                .map(u32::from_be_bytes)
+                                .is_some_and(is_ppc32_prev_boundary)
+                        });
+                        if prologue || prev_boundary {
+                            let slot = base + delta + (row as u64) * 4;
+                            pending.push((slot, target, prologue));
+                            continue;
+                        }
+                    }
+                    flush(&mut pending, &mut seeds);
+                }
+                scanned = scanned.saturating_add(usable);
+                delta = delta.saturating_add(usable as u64);
+            }
+            flush(&mut pending, &mut seeds);
+            if scanned >= self.limits.max_scan_bytes {
+                break;
+            }
+        }
+        for (slot, target) in seeds {
+            if self.candidates.len() >= self.limits.max_candidates {
+                self.warnings
+                    .insert("candidate limit reached during data pointer scan");
+                break;
+            }
+            if !self.decoded.is_interior(target) {
+                self.candidate(
+                    target,
+                    CandidateConfidence::Inferred,
+                    CandidateEvidence::DataPointer { slot },
+                );
+            }
+        }
+    }
+
     fn scan(&mut self, gaps: &[ExecutableRange], plt_got: Option<u64>) -> usize {
         let lookahead = match self.isa {
             InstructionSet::X86 if plt_got.is_some() => 11,
             InstructionSet::X86 | InstructionSet::X86_32 | InstructionSet::X86_16 => 3,
             InstructionSet::Aarch64 => 15,
+            InstructionSet::Power(crate::power::Variant::Ppc32) => 11,
             InstructionSet::Arm32(_)
             | InstructionSet::MipsI
             | InstructionSet::R5900
@@ -4005,6 +4102,20 @@ impl Traversal<'_> {
                             && last_frame.is_none_or(|last| address > last)
                             && let Some(frame) =
                                 aarch64::frame_sequence(suffix, self.image.uses_arm64e_x1_decoder())
+                        {
+                            last_frame = address.checked_add(frame as u64);
+                            self.candidate(
+                                address,
+                                CandidateConfidence::Speculative,
+                                CandidateEvidence::ProloguePattern,
+                            );
+                        }
+                        continue;
+                    }
+                    if self.isa == InstructionSet::Power(crate::power::Variant::Ppc32) {
+                        if self.isa.is_aligned(address)
+                            && last_frame.is_none_or(|last| address >= last)
+                            && let Some(frame) = ppc32_entry_prologue(suffix)
                         {
                             last_frame = address.checked_add(frame as u64);
                             self.candidate(
@@ -4358,6 +4469,52 @@ fn readable_spans(image: &Image) -> Vec<(u64, u64)> {
             Some((segment.address, segment.address.checked_add(backed)?))
         })
         .collect()
+}
+
+fn is_ppc32_prev_boundary(word: u32) -> bool {
+    // blr, bctr, zero/nop padding, or unconditional branch (`b` / `ba`).
+    word == 0x4e80_0020
+        || word == 0x4e80_0420
+        || word == 0x0000_0000
+        || word == 0x6000_0000
+        || ((word >> 26) == 18 && (word & 1) == 0)
+}
+
+fn ppc32_entry_prologue(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let word_at = |offset: usize| -> Option<u32> {
+        Some(u32::from_be_bytes(
+            bytes.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    };
+    let is_stwu_r1_neg = |w: u32| -> bool {
+        let disp = w as u16 as i16;
+        (w & 0xffff_8000) == 0x9421_8000 && disp < 0 && (disp & 3) == 0
+    };
+    let is_mflr_r0 = |w: u32| w == 0x7c08_02a6;
+    let is_nonneg_stack_save = |w: u32| -> bool {
+        (w & 0x8000) == 0
+            && matches!(
+                w & 0xfc1f_0000,
+                0x9001_0000 | 0xd801_0000 | 0xd001_0000 | 0xbc01_0000
+            )
+    };
+    let w0 = word_at(0)?;
+    let w1 = word_at(4)?;
+    if is_mflr_r0(w0) && is_stwu_r1_neg(w1) {
+        return Some(8);
+    }
+    if is_stwu_r1_neg(w0) {
+        if is_mflr_r0(w1) || word_at(8).is_some_and(is_mflr_r0) {
+            return Some(8);
+        }
+        if is_nonneg_stack_save(w1) {
+            return Some(8);
+        }
+    }
+    None
 }
 
 /// Mapped bytes read 4 KiB at a time, so a scan over every word of an

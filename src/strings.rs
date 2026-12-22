@@ -32,6 +32,20 @@ pub const STRING_INDEX_SCHEMA_VERSION: u32 = 1;
 /// and each stored region says whether every run in it was stored. v1
 /// scanned in file order and stopped at the first run with no room.
 pub const STRING_PROFILE: &str = "native-strings-v2";
+/// Laid-out Wii U RPX/RPL string indexes use a distinct profile so indexes
+/// scanned from raw compressed bytes under `STRING_PROFILE` are not reused.
+const WIIU_RPX_STRING_PROFILE: &str = "native-strings-v2-wiiu-rpx";
+
+fn expected_profile(root: &Path, binary_id: &str) -> &'static str {
+    let is_rpx = object_directory(root, binary_id, false)
+        .ok()
+        .is_some_and(|dir| crate::wiiu_rpx::is_wiiu_rpx_file(&dir.join("input.bin")));
+    if is_rpx {
+        WIIU_RPX_STRING_PROFILE
+    } else {
+        STRING_PROFILE
+    }
+}
 pub const MAX_STRING_PAGE: usize = 256;
 pub const MAX_STRING_REFERENCE_STRINGS: usize = 32;
 /// Bound on `limit * max_references` for one string reference page, so the
@@ -1237,7 +1251,7 @@ pub(crate) fn build_with_limits(
     }
     let metadata = StringMetadata {
         schema_version: STRING_INDEX_SCHEMA_VERSION,
-        profile: STRING_PROFILE.to_owned(),
+        profile: expected_profile(root, binary_id).to_owned(),
         binary_id: binary_id.to_owned(),
         status: if budget_limited || layout.is_none() {
             StringStatus::Partial
@@ -1533,6 +1547,7 @@ pub fn find_index(root: &Path, binary_id: &str) -> Result<Option<StringIndex>> {
         return Ok(None);
     };
     let mut found: Option<StringIndex> = None;
+    let expected = expected_profile(root, binary_id);
     for index_id in index_ids(&directory, "strings-")? {
         let Ok((_, manifest)) = open_index(
             root,
@@ -1542,7 +1557,7 @@ pub fn find_index(root: &Path, binary_id: &str) -> Result<Option<StringIndex>> {
         ) else {
             continue;
         };
-        if manifest.metadata.profile == STRING_PROFILE
+        if manifest.metadata.profile == expected
             && found.as_ref().is_none_or(|best| index_id < best.index_id)
         {
             found = Some(StringIndex {
