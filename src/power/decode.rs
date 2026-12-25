@@ -1497,17 +1497,17 @@ fn paired_single_op4(w: W) -> Option<Insn> {
     let a_form = match xo5 {
         10 => Some(("ps_sum0", B::new().f(rt).f(ra).f(fc).f(rb))),
         11 => Some(("ps_sum1", B::new().f(rt).f(ra).f(fc).f(rb))),
-        12 => Some(("ps_muls0", B::new().f(rt).f(ra).f(fc))),
-        13 => Some(("ps_muls1", B::new().f(rt).f(ra).f(fc))),
+        12 if rb == 0 => Some(("ps_muls0", B::new().f(rt).f(ra).f(fc))),
+        13 if rb == 0 => Some(("ps_muls1", B::new().f(rt).f(ra).f(fc))),
         14 => Some(("ps_madds0", B::new().f(rt).f(ra).f(fc).f(rb))),
         15 => Some(("ps_madds1", B::new().f(rt).f(ra).f(fc).f(rb))),
-        18 => Some(("ps_div", B::new().f(rt).f(ra).f(rb))),
-        20 => Some(("ps_sub", B::new().f(rt).f(ra).f(rb))),
-        21 => Some(("ps_add", B::new().f(rt).f(ra).f(rb))),
+        18 if fc == 0 => Some(("ps_div", B::new().f(rt).f(ra).f(rb))),
+        20 if fc == 0 => Some(("ps_sub", B::new().f(rt).f(ra).f(rb))),
+        21 if fc == 0 => Some(("ps_add", B::new().f(rt).f(ra).f(rb))),
         23 => Some(("ps_sel", B::new().f(rt).f(ra).f(fc).f(rb))),
-        24 => Some(("ps_res", B::new().f(rt).f(rb))),
-        25 => Some(("ps_mul", B::new().f(rt).f(ra).f(fc))),
-        26 => Some(("ps_rsqrte", B::new().f(rt).f(rb))),
+        24 if ra == 0 && fc == 0 => Some(("ps_res", B::new().f(rt).f(rb))),
+        25 if rb == 0 => Some(("ps_mul", B::new().f(rt).f(ra).f(fc))),
+        26 if ra == 0 && fc == 0 => Some(("ps_rsqrte", B::new().f(rt).f(rb))),
         28 => Some(("ps_msub", B::new().f(rt).f(ra).f(fc).f(rb))),
         29 => Some(("ps_madd", B::new().f(rt).f(ra).f(fc).f(rb))),
         30 => Some(("ps_nmsub", B::new().f(rt).f(ra).f(fc).f(rb))),
@@ -1519,28 +1519,28 @@ fn paired_single_op4(w: W) -> Option<Insn> {
     }
 
     match xo6 {
-        6 => {
+        6 if !rc => {
             return Some(insn(
                 w.0,
                 "psq_lx",
                 B::new().f(rt).ra0(ra).r(rb).i(w_flag).i(i_gqr),
             ));
         }
-        7 => {
+        7 if !rc => {
             return Some(insn(
                 w.0,
                 "psq_stx",
                 B::new().f(rt).ra0(ra).r(rb).i(w_flag).i(i_gqr),
             ));
         }
-        38 if ra != 0 && ra != rt => {
+        38 if !rc && ra != 0 && ra != rt => {
             return Some(insn(
                 w.0,
                 "psq_lux",
                 B::new().f(rt).r(ra).r(rb).i(w_flag).i(i_gqr),
             ));
         }
-        39 if ra != 0 => {
+        39 if !rc && ra != 0 => {
             return Some(insn(
                 w.0,
                 "psq_stux",
@@ -1551,19 +1551,19 @@ fn paired_single_op4(w: W) -> Option<Insn> {
     }
 
     Some(match xo10 {
-        0 => insn(w.0, "ps_cmpu0", B::new().cr(w.bf()).f(ra).f(rb)),
-        32 => insn(w.0, "ps_cmpo0", B::new().cr(w.bf()).f(ra).f(rb)),
-        40 => with_rc(insn(w.0, "ps_neg", B::new().f(rt).f(rb)), rc),
-        64 => insn(w.0, "ps_cmpu1", B::new().cr(w.bf()).f(ra).f(rb)),
-        72 => with_rc(insn(w.0, "ps_mr", B::new().f(rt).f(rb)), rc),
-        96 => insn(w.0, "ps_cmpo1", B::new().cr(w.bf()).f(ra).f(rb)),
-        136 => with_rc(insn(w.0, "ps_nabs", B::new().f(rt).f(rb)), rc),
-        264 => with_rc(insn(w.0, "ps_abs", B::new().f(rt).f(rb)), rc),
+        0 if (w.0 & 0x0060_0001) == 0 => insn(w.0, "ps_cmpu0", B::new().cr(w.bf()).f(ra).f(rb)),
+        32 if (w.0 & 0x0060_0001) == 0 => insn(w.0, "ps_cmpo0", B::new().cr(w.bf()).f(ra).f(rb)),
+        40 if ra == 0 => with_rc(insn(w.0, "ps_neg", B::new().f(rt).f(rb)), rc),
+        64 if (w.0 & 0x0060_0001) == 0 => insn(w.0, "ps_cmpu1", B::new().cr(w.bf()).f(ra).f(rb)),
+        72 if ra == 0 => with_rc(insn(w.0, "ps_mr", B::new().f(rt).f(rb)), rc),
+        96 if (w.0 & 0x0060_0001) == 0 => insn(w.0, "ps_cmpo1", B::new().cr(w.bf()).f(ra).f(rb)),
+        136 if ra == 0 => with_rc(insn(w.0, "ps_nabs", B::new().f(rt).f(rb)), rc),
+        264 if ra == 0 => with_rc(insn(w.0, "ps_abs", B::new().f(rt).f(rb)), rc),
         528 => with_rc(insn(w.0, "ps_merge00", B::new().f(rt).f(ra).f(rb)), rc),
         560 => with_rc(insn(w.0, "ps_merge01", B::new().f(rt).f(ra).f(rb)), rc),
         592 => with_rc(insn(w.0, "ps_merge10", B::new().f(rt).f(ra).f(rb)), rc),
         624 => with_rc(insn(w.0, "ps_merge11", B::new().f(rt).f(ra).f(rb)), rc),
-        1014 => insn(w.0, "dcbz_l", B::new().ra0(ra).r(rb)),
+        1014 if rt == 0 && !rc => insn(w.0, "dcbz_l", B::new().ra0(ra).r(rb)),
         _ => return None,
     })
 }
@@ -2317,6 +2317,20 @@ mod tests {
         assert_eq!(ppc32(0x1000_200c), "psq_lx f0, 0, r4, 0, 0");
         // dcbz_l 0, r3
         assert_eq!(ppc32(0x1000_1fec), "dcbz_l 0, r3");
+        // Reserved fields must not decode as paired-single instructions.
+        let is_paired_single = |word: u32| {
+            decode(word, None, 0x0200_0000, false)
+                .is_some_and(|i| i.mnemonic.starts_with("ps") || i.mnemonic == "dcbz_l")
+        };
+        assert!(!is_paired_single(0x10a1_106b)); // ps_add. with fc != 0
+        assert!(!is_paired_single(0x1001_0898)); // ps_muls0 with rb != 0
+        assert!(!is_paired_single(0x1001_0030)); // ps_res with ra != 0
+        assert!(!is_paired_single(0x1000_200d)); // psq_lx with rc = 1
+        assert!(!is_paired_single(0x1001_1001)); // ps_cmpu0 with rc = 1
+        assert!(!is_paired_single(0x1021_1000)); // ps_cmpu0 with reserved bit 10 set
+        assert!(!is_paired_single(0x1001_0050)); // ps_neg with ra != 0
+        assert!(!is_paired_single(0x1020_1fec)); // dcbz_l with rt != 0
+        assert!(!is_paired_single(0x1000_1fed)); // dcbz_l with rc = 1
         // 64-bit mode still decodes VMX/Power10 encodings.
         assert_eq!(
             decode(0x1234_a484, None, 0x1000, true).unwrap().to_string(),

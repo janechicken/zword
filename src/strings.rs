@@ -36,7 +36,7 @@ pub const STRING_PROFILE: &str = "native-strings-v2";
 /// scanned from raw compressed bytes under `STRING_PROFILE` are not reused.
 const WIIU_RPX_STRING_PROFILE: &str = "native-strings-v2-wiiu-rpx";
 
-fn expected_profile(root: &Path, binary_id: &str) -> &'static str {
+pub(crate) fn expected_profile(root: &Path, binary_id: &str) -> &'static str {
     let is_rpx = object_directory(root, binary_id, false)
         .ok()
         .is_some_and(|dir| crate::wiiu_rpx::is_wiiu_rpx_file(&dir.join("input.bin")));

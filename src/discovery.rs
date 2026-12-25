@@ -3983,27 +3983,33 @@ impl Traversal<'_> {
                 if usable == 0 {
                     break;
                 }
-                for (row, value) in bytes[..usable].chunks_exact(4).enumerate() {
-                    let target =
-                        u64::from(u32::from_be_bytes(value.try_into().expect("four bytes")));
+                for (row, value) in bytes[..usable].as_chunks::<4>().0.iter().enumerate() {
+                    let target = u64::from(u32::from_be_bytes(*value));
                     if target.is_multiple_of(4)
                         && self.is_code_address(target)
-                        && !self.decoded.is_interior(target)
-                        && let Some(code) = window.get(target, 12)
+                        && !self.decoded.is_covered(target)
                     {
-                        let prologue = ppc32_entry_prologue(code).is_some();
-                        let prev_boundary = target.checked_sub(4).is_some_and(|prev_addr| {
-                            self.image
-                                .read_code(prev_addr, 4)
-                                .ok()
-                                .and_then(|bytes| <[u8; 4]>::try_from(bytes.as_slice()).ok())
-                                .map(u32::from_be_bytes)
-                                .is_some_and(is_ppc32_prev_boundary)
-                        });
-                        if prologue || prev_boundary {
-                            let slot = base + delta + (row as u64) * 4;
-                            pending.push((slot, target, prologue));
-                            continue;
+                        let prologue = if let Some(code) = window.get(target, 12) {
+                            Some(ppc32_entry_prologue(code).is_some())
+                        } else {
+                            window
+                                .get(target, 8)
+                                .map(|code| ppc32_entry_prologue(code).is_some())
+                        };
+                        if let Some(prologue) = prologue {
+                            let prev_boundary = target.checked_sub(4).is_some_and(|prev_addr| {
+                                self.image
+                                    .read_code(prev_addr, 4)
+                                    .ok()
+                                    .and_then(|bytes| <[u8; 4]>::try_from(bytes.as_slice()).ok())
+                                    .map(u32::from_be_bytes)
+                                    .is_some_and(is_ppc32_prev_boundary)
+                            });
+                            if prologue || prev_boundary {
+                                let slot = base + delta + (row as u64) * 4;
+                                pending.push((slot, target, prologue));
+                                continue;
+                            }
                         }
                     }
                     flush(&mut pending, &mut seeds);
@@ -4022,7 +4028,7 @@ impl Traversal<'_> {
                     .insert("candidate limit reached during data pointer scan");
                 break;
             }
-            if !self.decoded.is_interior(target) {
+            if !self.decoded.is_covered(target) {
                 self.candidate(
                     target,
                     CandidateConfidence::Inferred,
@@ -4491,7 +4497,7 @@ fn ppc32_entry_prologue(bytes: &[u8]) -> Option<usize> {
     };
     let is_stwu_r1_neg = |w: u32| -> bool {
         let disp = w as u16 as i16;
-        (w & 0xffff_8000) == 0x9421_8000 && disp < 0 && (disp & 3) == 0
+        (w & 0xffff_8000) == 0x9421_8000 && disp < 0 && (disp & 7) == 0
     };
     let is_mflr_r0 = |w: u32| w == 0x7c08_02a6;
     let is_nonneg_stack_save = |w: u32| -> bool {
@@ -4506,9 +4512,16 @@ fn ppc32_entry_prologue(bytes: &[u8]) -> Option<usize> {
     if is_mflr_r0(w0) && is_stwu_r1_neg(w1) {
         return Some(8);
     }
+    if is_mflr_r0(w0) && (w1 & 0xffff_8000) == 0x9001_0000 && word_at(8).is_some_and(is_stwu_r1_neg)
+    {
+        return Some(12);
+    }
     if is_stwu_r1_neg(w0) {
-        if is_mflr_r0(w1) || word_at(8).is_some_and(is_mflr_r0) {
+        if is_mflr_r0(w1) {
             return Some(8);
+        }
+        if word_at(8).is_some_and(is_mflr_r0) {
+            return Some(12);
         }
         if is_nonneg_stack_save(w1) {
             return Some(8);
@@ -4753,6 +4766,10 @@ impl DecodedSet {
     /// Whether an instruction that starts below `address` covers it.
     pub(crate) fn is_interior(&self, address: u64) -> bool {
         self.covered.contains(address) && !self.starts.contains(address)
+    }
+
+    fn is_covered(&self, address: u64) -> bool {
+        self.covered.contains(address)
     }
 
     fn insert(&mut self, address: u64, len: u8) {

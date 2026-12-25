@@ -1140,7 +1140,15 @@ impl Image {
             }
             source.seek(SeekFrom::Start(0))?;
             let mut raw = Vec::new();
-            source.read_to_end(&mut raw)?;
+            (&mut source)
+                .take(crate::wiiu_rpx::MAX_RPX_BYTES + 1)
+                .read_to_end(&mut raw)?;
+            if raw.len() as u64 > crate::wiiu_rpx::MAX_RPX_BYTES {
+                bail!(
+                    "Wii U RPX/RPL is larger than {} MiB",
+                    crate::wiiu_rpx::MAX_RPX_BYTES >> 20
+                );
+            }
             let laid_out = crate::wiiu_rpx::layout(&raw)?;
             open_warnings.extend(
                 laid_out
@@ -10683,7 +10691,6 @@ pub fn rpx_layout_snapshot(
     let mut file = File::open(path)?;
     let mut head = [0u8; 64];
     let read = file.read(&mut head)?;
-    drop(file);
     if !crate::wiiu_rpx::is_wiiu_rpx(&head[..read]) {
         return Ok(None);
     }
@@ -10715,15 +10722,28 @@ pub fn rpx_layout_snapshot(
             }
         }
     }
-    let length = std::fs::metadata(path)?.len();
+    let length = file.metadata()?.len();
     if length > crate::wiiu_rpx::MAX_RPX_BYTES {
         return Err(anyhow::anyhow!(
             "Wii U RPX/RPL is {length} bytes; zword lays out inputs of at most {} MiB",
             crate::wiiu_rpx::MAX_RPX_BYTES >> 20
-        ));
+        )
+        .context(ObjectLayoutFailed));
     }
-    let bytes = std::fs::read(path)?;
-    let layout = crate::wiiu_rpx::layout(&bytes)?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(crate::wiiu_rpx::MAX_RPX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    drop(file);
+    if bytes.len() as u64 > crate::wiiu_rpx::MAX_RPX_BYTES {
+        return Err(anyhow::anyhow!(
+            "Wii U RPX/RPL is larger than {} MiB",
+            crate::wiiu_rpx::MAX_RPX_BYTES >> 20
+        )
+        .context(ObjectLayoutFailed));
+    }
+    let layout = crate::wiiu_rpx::layout(&bytes).context(ObjectLayoutFailed)?;
     drop(bytes);
     let digest = {
         use sha2::{Digest, Sha256};

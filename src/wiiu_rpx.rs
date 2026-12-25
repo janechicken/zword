@@ -7,7 +7,7 @@
 //! emits a conventional `ET_EXEC` ELF32 that ordinary ELF readers accept.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::Read,
     path::Path,
@@ -270,6 +270,17 @@ fn parse_sections(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Vec<RawSec
 
     let mut sections = Vec::with_capacity(shnum);
     let mut total_uncompressed: u64 = 0;
+    let charge_total = |total: &mut u64, add: u64, index: usize| -> Result<()> {
+        let new_total = total
+            .checked_add(add)
+            .context("uncompressed size total overflows")?;
+        ensure!(
+            new_total <= MAX_UNCOMPRESSED_TOTAL_BYTES,
+            "section {index} would raise the total uncompressed size above {MAX_UNCOMPRESSED_TOTAL_BYTES} bytes"
+        );
+        *total = new_total;
+        Ok(())
+    };
     for (index, hdr) in headers.into_iter().enumerate() {
         let required = hdr.sh_flags & SHF_ALLOC != 0
             || matches!(
@@ -294,6 +305,7 @@ fn parse_sections(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Vec<RawSec
                             "section {index} is marked zlib-compressed but is shorter than 4 bytes"
                         );
                     }
+                    charge_total(&mut total_uncompressed, raw.len() as u64, index)?;
                     warnings.push(format!(
                         "section {index}: zlib-compressed section is shorter than 4 bytes; keeping raw bytes"
                     ));
@@ -332,6 +344,7 @@ fn parse_sections(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Vec<RawSec
                         if required {
                             bail!("failed to decompress required section {index}: {reason}");
                         }
+                        charge_total(&mut total_uncompressed, raw.len() as u64, index)?;
                         warnings.push(format!(
                             "section {index}: failed to decompress optional zlib section ({reason}); keeping raw bytes"
                         ));
@@ -343,6 +356,7 @@ fn parse_sections(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Vec<RawSec
                     }
                 }
             } else {
+                charge_total(&mut total_uncompressed, raw.len() as u64, index)?;
                 data.extend_from_slice(raw);
             }
         }
@@ -860,6 +874,7 @@ pub fn layout(bytes: &[u8]) -> Result<RpxLayout> {
     // Map the allocated sections and compute their virtual extents.
     let mut mapped_indices = Vec::new();
     let mut mapped_sizes: Vec<u32> = vec![0; sections.len()];
+    let mut is_mapped = vec![false; sections.len()];
     for (index, section) in sections.iter().enumerate() {
         if section.sh_flags & SHF_ALLOC == 0 || section.sh_type == SHT_NULL {
             continue;
@@ -878,6 +893,7 @@ pub fn layout(bytes: &[u8]) -> Result<RpxLayout> {
             continue;
         }
         mapped_sizes[index] = size;
+        is_mapped[index] = true;
         mapped_indices.push(index);
     }
 
@@ -889,6 +905,10 @@ pub fn layout(bytes: &[u8]) -> Result<RpxLayout> {
         let end = start
             .checked_add(u64::from(mapped_sizes[index]))
             .with_context(|| format!("section {index} virtual range overflows"))?;
+        ensure!(
+            end <= (1_u64 << 32),
+            "section {index} virtual range exceeds 32-bit address space"
+        );
         max_mapped_end = max_mapped_end.max(end);
         mapped_ranges.push((start, end));
     }
@@ -943,7 +963,10 @@ pub fn layout(bytes: &[u8]) -> Result<RpxLayout> {
     };
 
     let reserved_end = if have_text_region {
-        text_alloc_end.unwrap_or(0)
+        align_down(
+            text_alloc_end.unwrap_or(0).min(1_u64 << 32),
+            u64::from(TRAMPOLINE_SIZE),
+        )
     } else {
         0
     };
@@ -1079,13 +1102,15 @@ pub fn layout(bytes: &[u8]) -> Result<RpxLayout> {
         if reloc.kind == R_PPC_NONE {
             continue;
         }
-        let Some(&target_orig) = mapped_indices
-            .iter()
-            .find(|&&index| index == reloc.target_section)
-        else {
+        if !is_mapped
+            .get(reloc.target_section)
+            .copied()
+            .unwrap_or(false)
+        {
             *skipped.entry("target section is not mapped").or_default() += 1;
             continue;
-        };
+        }
+        let target_orig = reloc.target_section;
         let target = &sections[target_orig];
         if target.sh_type == SHT_NOBITS {
             *skipped.entry("target section is NOBITS").or_default() += 1;
@@ -1220,7 +1245,7 @@ pub fn layout(bytes: &[u8]) -> Result<RpxLayout> {
                         .or_default() += 1;
                     continue;
                 }
-                let patched = (inst & 0xFFBF_0003) | ((distance as u32) & 0xFFFC);
+                let patched = (inst & 0xFFFF_0003) | ((distance as u32) & 0xFFFC);
                 if !patch_slice(data, patch_offset, &patched.to_be_bytes()) {
                     *skipped
                         .entry("4-byte instruction patch is out of bounds")
@@ -1431,12 +1456,16 @@ fn synthesize_elf(input: &SynthesisInput<'_>, mut warnings: Vec<String>) -> Resu
             SHT_RPL_IMPORTS | SHT_RPL_EXPORTS => SHT_PROGBITS,
             other => other,
         };
+        let mut sh_flags = section.sh_flags & !SHF_RPL_ZLIB;
+        if matches!(section.sh_type, SHT_RPL_IMPORTS | SHT_RPL_EXPORTS) {
+            sh_flags &= !SHF_EXECINSTR;
+        }
         let out_index = out_sections.len();
         orig_to_out[orig] = out_index;
         out_sections.push(OutSection {
             name: section.name.clone(),
             sh_type,
-            sh_flags: section.sh_flags & !SHF_RPL_ZLIB,
+            sh_flags,
             sh_addr: section.sh_addr,
             sh_link: 0,
             sh_info: 0,
@@ -1471,6 +1500,7 @@ fn synthesize_elf(input: &SynthesisInput<'_>, mut warnings: Vec<String>) -> Resu
     let mut strtab = StringTable::new();
     let mut locals: Vec<OutSymbol> = Vec::new();
     let mut globals: Vec<OutSymbol> = Vec::new();
+    let mut existing_symbols: HashSet<(String, u32)> = HashSet::new();
 
     for (index, symbol) in symbols.iter().enumerate() {
         if index == 0 || symbol.shndx == 0 {
@@ -1499,6 +1529,7 @@ fn synthesize_elf(input: &SynthesisInput<'_>, mut warnings: Vec<String>) -> Resu
             other: symbol.other,
             shndx: out_index as u16,
         };
+        existing_symbols.insert((symbol.name.clone(), symbol.value));
         if (symbol.info >> 4) == STB_LOCAL {
             locals.push(out);
         } else {
@@ -1510,23 +1541,20 @@ fn synthesize_elf(input: &SynthesisInput<'_>, mut warnings: Vec<String>) -> Resu
         if export.name.is_empty() {
             continue;
         }
-        let exists = locals
-            .iter()
-            .chain(globals.iter())
-            .any(|sym| sym.name == export.name && sym.value == export.addr);
-        if exists {
+        let key = (export.name.clone(), export.addr);
+        if existing_symbols.contains(&key) {
             continue;
         }
-        let containing = sections
+        let containing = mapped_indices
             .iter()
-            .enumerate()
-            .find(|(orig, section)| {
-                mapped_indices.contains(orig)
-                    && u64::from(export.addr) >= u64::from(section.sh_addr)
+            .copied()
+            .find(|&orig| {
+                let section = &sections[orig];
+                u64::from(export.addr) >= u64::from(section.sh_addr)
                     && u64::from(export.addr)
-                        < u64::from(section.sh_addr) + u64::from(mapped_sizes[*orig])
+                        < u64::from(section.sh_addr) + u64::from(mapped_sizes[orig])
             })
-            .map(|(orig, _)| orig_to_out[orig]);
+            .map(|orig| orig_to_out[orig]);
         let Some(out_index) = containing else {
             warnings.push(format!(
                 "export {} at {:#x} does not lie in a mapped section; symbol omitted",
@@ -1534,6 +1562,7 @@ fn synthesize_elf(input: &SynthesisInput<'_>, mut warnings: Vec<String>) -> Resu
             ));
             continue;
         };
+        existing_symbols.insert(key);
         let info = (STB_GLOBAL << 4)
             | if export.is_function {
                 STT_FUNC
@@ -1578,10 +1607,7 @@ fn synthesize_elf(input: &SynthesisInput<'_>, mut warnings: Vec<String>) -> Resu
             };
             (import.table_ea, 8, (STB_GLOBAL << 4) | kind, out_index)
         };
-        let exists = globals
-            .iter()
-            .any(|sym| sym.name == import.name && sym.value == value);
-        if exists {
+        if !existing_symbols.insert((import.name.clone(), value)) {
             continue;
         }
         globals.push(OutSymbol {
@@ -1698,7 +1724,8 @@ fn synthesize_elf(input: &SynthesisInput<'_>, mut warnings: Vec<String>) -> Resu
     out[20..24].copy_from_slice(&1_u32.to_be_bytes());
     out[24..28].copy_from_slice(&entry.to_be_bytes());
     out[28..32].copy_from_slice(&52_u32.to_be_bytes());
-    out[32..36].copy_from_slice(&(shoff as u32).to_be_bytes());
+    let shoff_u32 = u32::try_from(shoff).context("ELF section header offset exceeds 4 GiB")?;
+    out[32..36].copy_from_slice(&shoff_u32.to_be_bytes());
     out[36..40].copy_from_slice(&0_u32.to_be_bytes());
     out[40..42].copy_from_slice(&52_u16.to_be_bytes());
     out[42..44].copy_from_slice(&32_u16.to_be_bytes());
@@ -2237,8 +2264,28 @@ mod tests {
         assert_eq!(word(32) & 0xFFFF, ghs(34, R_PPC_GHS_REL16_HI));
         assert_eq!(word(36) & 0xFFFF, ghs(38, R_PPC_GHS_REL16_LO));
 
-        // Thunk bytes.
+        // Thunk bytes and non-executable import table flags.
+        let fimport = file.section_by_name(".fimport_coreinit").unwrap();
+        let object::SectionFlags::Elf { sh_flags, .. } = fimport.flags() else {
+            panic!("expected ELF flags for .fimport_coreinit");
+        };
+        assert!(!sh_flags.contains(object::elf::SHF_EXECINSTR));
+        let fimport_seg = file
+            .segments()
+            .find(|segment| segment.address() == fimport.address())
+            .unwrap();
+        assert!(!fimport_seg.permissions().executable());
+
         let thunk = file.section_by_name(".rpl.thunks").unwrap();
+        let object::SectionFlags::Elf { sh_flags, .. } = thunk.flags() else {
+            panic!("expected ELF flags for .rpl.thunks");
+        };
+        assert!(sh_flags.contains(object::elf::SHF_EXECINSTR));
+        let thunk_seg = file
+            .segments()
+            .find(|segment| segment.address() == thunk.address())
+            .unwrap();
+        assert!(thunk_seg.permissions().executable());
         let thunk_data = thunk.data().unwrap();
         let thunk_offset = usize::try_from(u64::from(thunk_ea) - thunk.address()).unwrap();
         assert_eq!(
@@ -2472,6 +2519,117 @@ mod tests {
         assert!(
             file.symbols()
                 .any(|sym| sym.name() == Ok("OSReport") && sym.address() == 0x0200_1000)
+        );
+    }
+
+    #[test]
+    fn rel14_preserves_bo_bit_for_bdz() {
+        let text_addr = 0x1000_u32;
+        let target_addr = text_addr + 0x10;
+        let mut text = vec![0_u8; 0x20];
+        // bdz +0 (OPCD=16, BO=18 -> bit 22 set)
+        text[0..4].copy_from_slice(&0x4240_0000_u32.to_be_bytes());
+        // target at +0x10: blr
+        text[0x10..0x14].copy_from_slice(&0x4E80_0020_u32.to_be_bytes());
+
+        let mut strtab = vec![0_u8];
+        let name_target = strtab.len() as u32;
+        strtab.extend_from_slice(b"loop_exit\0");
+
+        let mut symtab = Vec::new();
+        symtab.extend_from_slice(&[0_u8; 16]);
+        symtab.extend_from_slice(&symbol_bytes(
+            name_target,
+            target_addr,
+            4,
+            (STB_LOCAL << 4) | STT_FUNC,
+            1,
+        ));
+
+        let rela_text = rela_bytes(text_addr, 1, R_PPC_REL14, 0).to_vec();
+        let sections = vec![
+            SectionSpec {
+                name: ".text",
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+                sh_addr: text_addr,
+                sh_link: 0,
+                sh_info: 0,
+                sh_entsize: 0,
+                data: text,
+                nobits: false,
+            },
+            SectionSpec {
+                name: ".rela.text",
+                sh_type: SHT_RELA,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_link: 3,
+                sh_info: 1,
+                sh_entsize: 12,
+                data: rela_text,
+                nobits: false,
+            },
+            SectionSpec {
+                name: ".symtab",
+                sh_type: SHT_SYMTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_link: 4,
+                sh_info: 2,
+                sh_entsize: 16,
+                data: symtab,
+                nobits: false,
+            },
+            SectionSpec {
+                name: ".strtab",
+                sh_type: SHT_STRTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_link: 0,
+                sh_info: 0,
+                sh_entsize: 0,
+                data: strtab,
+                nobits: false,
+            },
+        ];
+        let input = build_rpx(sections);
+        let laid = layout(&input).unwrap();
+        assert!(laid.warnings.is_empty(), "{:?}", laid.warnings);
+        let file = object::File::parse(laid.bytes.as_slice()).unwrap();
+        let text_out = file.section_by_name(".text").unwrap();
+        let data = text_out.data().unwrap();
+        let inst = u32::from_be_bytes(data[0..4].try_into().unwrap());
+        assert_eq!(inst & 0x0040_0000, 0x0040_0000);
+        assert_eq!(inst, 0x4240_0010);
+    }
+
+    #[test]
+    fn rejects_overlapping_uncompressed_sections_above_total_limit() {
+        let blob_size = 1_usize << 20;
+        let section_count = 513_usize;
+        let shnum = section_count + 1;
+        let shoff = 52 + blob_size;
+        let mut input = header(b"\x7fELF");
+        input[32..36].copy_from_slice(&(shoff as u32).to_be_bytes());
+        input[46..48].copy_from_slice(&40_u16.to_be_bytes());
+        input[48..50].copy_from_slice(&(shnum as u16).to_be_bytes());
+        input[50..52].copy_from_slice(&0_u16.to_be_bytes());
+        input.resize(shoff + shnum * 40, 0);
+
+        let mut shdr = [0_u8; 40];
+        shdr[4..8].copy_from_slice(&SHT_PROGBITS.to_be_bytes());
+        shdr[16..20].copy_from_slice(&52_u32.to_be_bytes());
+        shdr[20..24].copy_from_slice(&(blob_size as u32).to_be_bytes());
+        for index in 1..shnum {
+            let start = shoff + index * 40;
+            input[start..start + 40].copy_from_slice(&shdr);
+        }
+
+        let err = layout(&input).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("total uncompressed size"),
+            "{err:#}"
         );
     }
 }

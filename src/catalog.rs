@@ -433,7 +433,7 @@ fn entry(root: &Path, binary_id: &str, listed: usize) -> Result<BinaryEntry> {
                 index_id: index.index_id,
                 summary: serde_json::json!({
                     "profile": index.metadata.profile,
-                    "current_profile": index.metadata.profile == strings::STRING_PROFILE,
+                    "current_profile": index.metadata.profile == strings::expected_profile(root, binary_id),
                     "status": index.metadata.status,
                     "format": index.metadata.format,
                     "strings": index.metadata.coverage.strings,
