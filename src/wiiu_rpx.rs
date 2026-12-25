@@ -241,11 +241,14 @@ fn parse_sections(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Vec<RawSec
         "ELF has too many section headers ({shnum_u32} > 65280)"
     );
     let shnum = shnum_u32 as usize;
-    let shstrndx = shstr_u32 as usize;
-    ensure!(
-        shstrndx < shnum,
-        "ELF section string table index {shstrndx} is outside {shnum} sections"
-    );
+    let shstrndx = if (shstr_u32 as usize) < shnum {
+        Some(shstr_u32 as usize)
+    } else {
+        warnings.push(format!(
+            "ELF section string table index {shstr_u32} is outside {shnum} sections; section names omitted"
+        ));
+        None
+    };
     let table_size = shentsize
         .checked_mul(shnum)
         .context("ELF section header table size overflows")?;
@@ -358,8 +361,8 @@ fn parse_sections(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Vec<RawSec
         });
     }
 
-    let shstr_data = sections
-        .get(shstrndx)
+    let shstr_data = shstrndx
+        .and_then(|idx| sections.get(idx))
         .map(|section| section.data.clone())
         .unwrap_or_default();
     for section in &mut sections {
@@ -368,33 +371,45 @@ fn parse_sections(bytes: &[u8], warnings: &mut Vec<String>) -> Result<Vec<RawSec
     Ok(sections)
 }
 
-fn parse_file_info(sections: &[RawSection]) -> Result<FileInfo> {
+fn parse_file_info(sections: &[RawSection], warnings: &mut Vec<String>) -> FileInfo {
     let Some(section) = sections
         .iter()
         .find(|section| section.sh_type == SHT_RPL_FILEINFO)
     else {
-        return Ok(FileInfo::default());
+        return FileInfo::default();
     };
     let data = &section.data;
-    ensure!(
-        data.len() >= 44,
-        "RPL FILEINFO section is too short ({} bytes, need at least 44)",
-        data.len()
-    );
-    let version = u32_be(data, 0).context("RPL FILEINFO lacks version")?;
-    let text_size = u32_be(data, 4).context("RPL FILEINFO lacks text size")?;
-    let tramp_adj = u32_be(data, 32).context("RPL FILEINFO lacks trampoline adjustment")?;
-    let sda_base = u32_be(data, 36).context("RPL FILEINFO lacks SDA base")?;
-    let sda2_base = u32_be(data, 40).context("RPL FILEINFO lacks SDA2 base")?;
+    if data.len() < 44 {
+        warnings.push(format!(
+            "RPL FILEINFO section is shorter than 44 bytes ({} bytes); ignoring fileinfo",
+            data.len()
+        ));
+        return FileInfo::default();
+    }
+    let Some(version) = u32_be(data, 0) else {
+        return FileInfo::default();
+    };
+    let Some(text_size) = u32_be(data, 4) else {
+        return FileInfo::default();
+    };
+    let Some(tramp_adj) = u32_be(data, 32) else {
+        return FileInfo::default();
+    };
+    let Some(sda_base) = u32_be(data, 36) else {
+        return FileInfo::default();
+    };
+    let Some(sda2_base) = u32_be(data, 40) else {
+        return FileInfo::default();
+    };
     let is_rpx = version >= 0xCAFE_0401
         && data.len() >= 64
-        && (u32_be(data, 52).context("RPL FILEINFO lacks flags")? & 0x2) != 0;
+        && u32_be(data, 52).is_some_and(|flags| (flags & 0x2) != 0);
     let tls_module_index = if version >= 0xCAFE_0402 && data.len() >= 96 {
-        Some(i16_be(data, 88).context("RPL FILEINFO lacks TLS module index")?)
+        i16_be(data, 88)
     } else {
         None
     };
-    Ok(FileInfo {
+    FileInfo {
         present: true,
         text_size,
         tramp_adj,
@@ -402,7 +417,7 @@ fn parse_file_info(sections: &[RawSection]) -> Result<FileInfo> {
         sda2_base,
         is_rpx,
         tls_module_index,
-    })
+    }
 }
 
 struct Symbol {
@@ -455,6 +470,8 @@ struct Import {
     name: String,
     is_function: bool,
     is_tls: bool,
+    table_ea: u32,
+    orig_shndx: usize,
     thunk_ea: Option<u32>,
     tls_module_index: Option<u32>,
 }
@@ -520,6 +537,8 @@ fn collect_imports(sections: &[RawSection], symbols: &[Symbol], fileinfo: &FileI
             name: symbol.name.clone(),
             is_function,
             is_tls,
+            table_ea: symbol.value,
+            orig_shndx: symbol.shndx as usize,
             thunk_ea: None,
             tls_module_index,
         });
@@ -545,7 +564,8 @@ fn collect_exports(sections: &[RawSection]) -> Vec<Export> {
         if data.len() < 8 {
             continue;
         }
-        let is_function = section.name == ".fexports";
+        let is_function = section.name == ".fexports"
+            || (section.name.is_empty() && (section.sh_flags & SHF_EXECINSTR) != 0);
         // Layout: an 8-byte header (4-byte count + 4-byte CRC32), then
         // count 8-byte rows of (address, name offset in this section; high
         // bit is a flag).
@@ -832,10 +852,9 @@ pub fn layout(bytes: &[u8]) -> Result<RpxLayout> {
 
     let mut warnings = Vec::new();
     let mut sections = parse_sections(bytes, &mut warnings)?;
-    let fileinfo = parse_file_info(&sections)?;
+    let fileinfo = parse_file_info(&sections, &mut warnings);
     let symbols = parse_symbols(&sections)?;
     let mut imports = collect_imports(&sections, &symbols, &fileinfo);
-    let exports = collect_exports(&sections);
     let relocations = collect_relocs(&sections, &mut warnings);
 
     // Map the allocated sections and compute their virtual extents.
@@ -951,27 +970,60 @@ pub fn layout(bytes: &[u8]) -> Result<RpxLayout> {
         None
     };
 
-    let mut fallback_start = align_up(max_mapped_end, 0x1000).unwrap_or(max_mapped_end);
-    if fallback_start == 0 {
-        fallback_start = 0x1000;
-    }
-    if let Some(end) = text_alloc_end {
-        let after_reserved = align_up(end, 0x1000).unwrap_or(end);
-        fallback_start = fallback_start.max(after_reserved);
-    }
-    let fallback_limit = u64::from(u32::MAX) + 1;
+    let fallback_thunk_slots = imports.entries.iter().filter(|imp| imp.is_function).count() as u64;
+    let fallback_thunk_bytes = fallback_thunk_slots.saturating_mul(u64::from(THUNK_SIZE));
+    let fallback_limit_default = u64::from(u32::MAX) + 1;
+
+    // Prefer placing fallback thunks/trampolines right after `.text` (and any
+    // reserved text region) when there is unmapped space before the next
+    // section, so REL24 calls from `.text` stay within +/-32 MiB.
+    let near_text_region = text_load_end.and_then(|load_end| {
+        let base = if reserved_valid {
+            load_end.max(reserved_end)
+        } else {
+            load_end
+        };
+        let start = align_up(base, 0x1000)?;
+        if start == 0 || start >= fallback_limit_default {
+            return None;
+        }
+        let next_mapped = mapped_ranges
+            .iter()
+            .map(|&(lo, _)| lo)
+            .find(|&lo| lo >= start)
+            .unwrap_or(fallback_limit_default);
+        let min_needed = align_up(fallback_thunk_bytes, u64::from(TRAMPOLINE_SIZE))?;
+        if start.checked_add(min_needed)? <= next_mapped && !overlaps_mapped(start, next_mapped) {
+            Some((start, next_mapped))
+        } else {
+            None
+        }
+    });
+
+    let (fallback_start, fallback_limit) = if let Some((start, limit)) = near_text_region {
+        (start, limit)
+    } else {
+        let mut start = align_up(max_mapped_end, 0x1000).unwrap_or(max_mapped_end);
+        if start == 0 {
+            start = 0x1000;
+        }
+        if let Some(end) = text_alloc_end {
+            let after_reserved = align_up(end, 0x1000).unwrap_or(end);
+            start = start.max(after_reserved);
+        }
+        (start, fallback_limit_default)
+    };
     ensure!(
         fallback_start < fallback_limit,
         "fallback code region exceeds the 32-bit address space"
     );
-    let fallback_thunk_slots = imports.entries.iter().filter(|imp| imp.is_function).count() as u64;
     let fallback_tramp_start = align_up(
-        fallback_start.saturating_add(fallback_thunk_slots * u64::from(THUNK_SIZE)),
+        fallback_start.saturating_add(fallback_thunk_bytes),
         u64::from(TRAMPOLINE_SIZE),
     )
     .unwrap_or(fallback_limit);
     ensure!(
-        fallback_tramp_start < fallback_limit,
+        fallback_tramp_start <= fallback_limit,
         "fallback code region exceeds the 32-bit address space"
     );
 
@@ -1247,6 +1299,7 @@ pub fn layout(bytes: &[u8]) -> Result<RpxLayout> {
             }
         }
     }
+    let exports = collect_exports(&sections);
     let code_ranges = allocator.finish();
     let skipped_total: usize = skipped.values().sum();
     if skipped_total > 0 {
@@ -1498,27 +1551,44 @@ fn synthesize_elf(input: &SynthesisInput<'_>, mut warnings: Vec<String>) -> Resu
     }
 
     for import in &imports.entries {
-        let Some(thunk_ea) = import.thunk_ea else {
-            continue;
-        };
         if import.name.is_empty() {
             continue;
         }
-        let Some(range_index) = find_containing_range(code_ranges, thunk_ea) else {
-            continue;
+        let (value, size, info, out_index) = if let Some(thunk_ea) = import.thunk_ea {
+            let Some(range_index) = find_containing_range(code_ranges, thunk_ea) else {
+                continue;
+            };
+            (
+                thunk_ea,
+                THUNK_SIZE,
+                (STB_GLOBAL << 4) | STT_FUNC,
+                code_out_base + range_index,
+            )
+        } else {
+            let Some(&out_index) = orig_to_out.get(import.orig_shndx) else {
+                continue;
+            };
+            if out_index == 0 {
+                continue;
+            }
+            let kind = if import.is_function {
+                STT_FUNC
+            } else {
+                STT_OBJECT
+            };
+            (import.table_ea, 8, (STB_GLOBAL << 4) | kind, out_index)
         };
-        let out_index = code_out_base + range_index;
         let exists = globals
             .iter()
-            .any(|sym| sym.name == import.name && sym.value == thunk_ea);
+            .any(|sym| sym.name == import.name && sym.value == value);
         if exists {
             continue;
         }
         globals.push(OutSymbol {
             name: import.name.clone(),
-            value: thunk_ea,
-            size: THUNK_SIZE,
-            info: (STB_GLOBAL << 4) | STT_FUNC,
+            value,
+            size,
+            info,
             other: 0,
             shndx: out_index as u16,
         });
@@ -2220,5 +2290,188 @@ mod tests {
         let file = object::File::parse(layout.bytes.as_slice()).unwrap();
         let thunk = file.section_by_name(".rpl.thunks").unwrap();
         assert_eq!(thunk.address(), 0x1100);
+    }
+
+    #[test]
+    fn handles_short_fileinfo_relocated_exports_and_near_text_thunks() {
+        let text_addr = 0x0200_0000_u32;
+        let rodata_addr = 0x1000_0000_u32;
+        let import_addr = 0xC000_0060_u32;
+        let export_addr = 0xC000_0020_u32;
+
+        // .text: bl import_fn; blr.
+        let mut text = vec![0_u8; 8];
+        text[0..4].copy_from_slice(&0x4800_0001_u32.to_be_bytes());
+        text[4..8].copy_from_slice(&0x4E80_0020_u32.to_be_bytes());
+
+        // .fexports has a 0 placeholder patched by .rela.fexports.
+        let mut fexports = Vec::new();
+        fexports.extend_from_slice(&1_u32.to_be_bytes());
+        fexports.extend_from_slice(&0_u32.to_be_bytes());
+        fexports.extend_from_slice(&0_u32.to_be_bytes());
+        fexports.extend_from_slice(&16_u32.to_be_bytes());
+        fexports.extend_from_slice(b"rpl_init\0");
+
+        let mut strtab = vec![0_u8];
+        let name_import = strtab.len() as u32;
+        strtab.extend_from_slice(b"OSReport\0");
+        let name_text = strtab.len() as u32;
+        strtab.extend_from_slice(b".text\0");
+
+        const STT_SECTION: u8 = 3;
+        let mut symtab = Vec::new();
+        symtab.extend_from_slice(&[0_u8; 16]);
+        // sym 1: .text section symbol (section 1)
+        symtab.extend_from_slice(&symbol_bytes(
+            name_text,
+            text_addr,
+            8,
+            (STB_LOCAL << 4) | STT_SECTION,
+            1,
+        ));
+        // sym 2: OSReport in .fimport_coreinit (section 3)
+        symtab.extend_from_slice(&symbol_bytes(
+            name_import,
+            import_addr + 8,
+            0,
+            (STB_GLOBAL << 4) | STT_FUNC,
+            3,
+        ));
+
+        let rela_text = rela_bytes(text_addr, 2, R_PPC_REL24, 0).to_vec();
+        let rela_fexports = rela_bytes(export_addr + 8, 1, R_PPC_ADDR32, 0).to_vec();
+
+        // Short FILEINFO (< 44 bytes) must warn and fall back, not fail.
+        let short_fileinfo = vec![0xCA, 0xFE, 0x04, 0x02, 0, 0, 0, 0];
+
+        let sections = vec![
+            SectionSpec {
+                name: ".text",
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_ALLOC | SHF_EXECINSTR | SHF_RPL_ZLIB,
+                sh_addr: text_addr,
+                sh_link: 0,
+                sh_info: 0,
+                sh_entsize: 0,
+                data: compressed_section(&text),
+                nobits: false,
+            },
+            SectionSpec {
+                name: ".rodata",
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_ALLOC,
+                sh_addr: rodata_addr,
+                sh_link: 0,
+                sh_info: 0,
+                sh_entsize: 0,
+                data: b"ok\0\0".to_vec(),
+                nobits: false,
+            },
+            SectionSpec {
+                name: ".fimport_coreinit",
+                sh_type: SHT_RPL_IMPORTS,
+                sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+                sh_addr: import_addr,
+                sh_link: 0,
+                sh_info: 0,
+                sh_entsize: 0,
+                data: vec![0_u8; 0x20],
+                nobits: false,
+            },
+            SectionSpec {
+                name: ".fexports",
+                sh_type: SHT_RPL_EXPORTS,
+                sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+                sh_addr: export_addr,
+                sh_link: 0,
+                sh_info: 0,
+                sh_entsize: 0,
+                data: fexports,
+                nobits: false,
+            },
+            SectionSpec {
+                name: ".rela.text",
+                sh_type: SHT_RELA,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_link: 7,
+                sh_info: 1,
+                sh_entsize: 12,
+                data: rela_text,
+                nobits: false,
+            },
+            SectionSpec {
+                name: ".rela.fexports",
+                sh_type: SHT_RELA,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_link: 7,
+                sh_info: 4,
+                sh_entsize: 12,
+                data: rela_fexports,
+                nobits: false,
+            },
+            SectionSpec {
+                name: ".symtab",
+                sh_type: SHT_SYMTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_link: 8,
+                sh_info: 2,
+                sh_entsize: 16,
+                data: symtab,
+                nobits: false,
+            },
+            SectionSpec {
+                name: ".strtab",
+                sh_type: SHT_STRTAB,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_link: 0,
+                sh_info: 0,
+                sh_entsize: 0,
+                data: strtab,
+                nobits: false,
+            },
+            SectionSpec {
+                name: ".rpl.fileinfo",
+                sh_type: SHT_RPL_FILEINFO,
+                sh_flags: 0,
+                sh_addr: 0,
+                sh_link: 0,
+                sh_info: 0,
+                sh_entsize: 0,
+                data: short_fileinfo,
+                nobits: false,
+            },
+        ];
+
+        let mut input = build_rpx(sections);
+        input[24..28].copy_from_slice(&text_addr.to_be_bytes());
+        let laid = layout(&input).unwrap();
+        assert!(
+            laid.warnings
+                .iter()
+                .any(|w| w.contains("RPL FILEINFO section is shorter than 44 bytes")),
+            "{:?}",
+            laid.warnings
+        );
+        // No skipped relocations: thunk must sit near .text, within REL24 reach.
+        assert!(
+            !laid.warnings.iter().any(|w| w.contains("skipped")),
+            "{:?}",
+            laid.warnings
+        );
+        let file = object::File::parse(laid.bytes.as_slice()).unwrap();
+        let thunk = file.section_by_name(".rpl.thunks").unwrap();
+        assert_eq!(thunk.address(), 0x0200_1000);
+        assert!(
+            file.symbols()
+                .any(|sym| sym.name() == Ok("rpl_init") && sym.address() == u64::from(text_addr))
+        );
+        assert!(
+            file.symbols()
+                .any(|sym| sym.name() == Ok("OSReport") && sym.address() == 0x0200_1000)
+        );
     }
 }
